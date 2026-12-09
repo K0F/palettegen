@@ -1,0 +1,44 @@
+# palettegen
+
+Zero-bloat C99 nástroj pro deterministickou extrakci **vždy přesně `K` (výchozí 256) unikátních barev** z libovolného obrázku (JPEG, PNG, PPM) do 1D CLUT palety pro ImageMagick.
+
+## Režimy vzorkování (`-m`)
+
+### 1. `lines` (výchozí) — 4 stejnodélkové oracle čáry + lerp + deterministický seed
+- Z přenositelného deterministického `SplitMix64` PRNG (`-S <seed>`, výchozí `1818`) vygeneruje **`L` (výchozí `4`) stejně dlouhých čar** (`0.85 * min(W, H)`) rovnoměrně rozmístěných po celém plátně (stratifikované středy i úhly).
+- Podél každé čáry lineární interpolací (**lerp**) naseká `K / L` vzorků pixelů (`256 / 4 = 64` vzorků na čáru).
+- Přes 2 MiB bitset (`2^24` bitů, `O(1)`) hlídá přesnou unikátnost každé RGB barvy; při duplicitě provede deterministický mikro-posun kolem bodu na čáře (a v krajním případě doplní nesoudělným krokem) — výsledek má **vždy přesně `K` unikátních barev** a pro stejný `-S <seed>` je bitově identický.
+- S volbou `-D overlay.png` uloží vizualizaci všech 4 čar a vzorkovaných bodů přímo přes zdrojový obrázek.
+
+### 2. `stride` — nesoudělný lineární krok se zlatým řezem
+- Rovnoměrný 1D průchod přes všech `N = W * H` pixelů krokem `step ≈ N / K` splňujícím `gcd(step, N) == 1`, `gcd(step, W) == 1` a `step % W ≈ W / φ`.
+
+## Kompilace, testy a instalace
+
+```sh
+make
+make test
+make install   # nainstaluje do ~/bin/palettegen
+```
+
+## Použití s ImageMagick (`-ordered-dither` + `-clut`)
+
+```sh
+# Přímá roura bez dočasných souborů (4 oracle čáry, seed 1818, 256 barev):
+palettegen -S 1818 -n 256 paleta.jpg | \
+  magick vstup.jpg -colorspace Gray -auto-level \
+    -ordered-dither o8x8,256 \
+    ppm:- -interpolate Nearest -clut \
+    vystup.png
+
+# Uložení 256×1 PNG LUT, náhledového proužku 256×32 a debug náhledu 4 čar:
+palettegen -v -S 1818 -L 4 -n 256 -D oracle_lines.png -o lut256.png paleta.jpg
+palettegen -S 1818 -L 4 -n 256 -H 32 -o strip256.png paleta.jpg
+
+# Alternativní seed nebo režim stride (zlatý řez):
+palettegen -S 42 -n 256 paleta.jpg > lut_s42.ppm
+palettegen -m stride -n 256 paleta.jpg > lut_stride.ppm
+
+# Export jako ImageMagick xc:'#rrggbb' argumenty:
+palettegen -m stride -n 11 -f xc paleta.jpg
+```

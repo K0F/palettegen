@@ -1,0 +1,4 @@
+palettegen
+*.o
+*.png
+*.ppm
