@@ -1,74 +1,87 @@
 # palettegen
 
-Zero-bloat C99 nástroj pro deterministickou extrakci **vždy přesně `K` (výchozí 256) unikátních barev** z libovolného obrázku (JPEG, PNG, PPM) do 1D CLUT palety pro ImageMagick.
+C99 CLI for deterministic color palette extraction, image-to-image palette transfer, and 1-bit Xerox dithering. Supports JPEG, PNG, and PPM (P6/P3).
 
-## Režimy vzorkování (`-m`)
+## Build
 
-### 1. `lines` (výchozí) — 4 stejnodélkové oracle čáry + lerp + deterministický seed
-- Z přenositelného deterministického `SplitMix64` PRNG (`-S <seed>`, výchozí `1818`) vygeneruje **`L` (výchozí `4`) stejně dlouhých čar** (`0.85 * min(W, H)`) rovnoměrně rozmístěných po celém plátně (stratifikované středy i úhly).
-- Podél každé čáry lineární interpolací (**lerp**) naseká `K / L` vzorků pixelů (`256 / 4 = 64` vzorků na čáru).
-- Přes 2 MiB bitset (`2^24` bitů, `O(1)`) hlídá přesnou unikátnost každé RGB barvy; při duplicitě provede deterministický mikro-posun kolem bodu na čáře (a v krajním případě doplní nesoudělným krokem) — výsledek má **vždy přesně `K` unikátních barev** a pro stejný `-S <seed>` je bitově identický.
-- S volbou `-D overlay.png` uloží vizualizaci všech 4 čar a vzorkovaných bodů přímo přes zdrojový obrázek.
-
-### 2. `stride` — nesoudělný lineární krok se zlatým řezem
-- Rovnoměrný 1D průchod přes všech `N = W * H` pixelů krokem `step ≈ N / K` splňujícím `gcd(step, N) == 1`, `gcd(step, W) == 1` a `step % W ≈ W / φ`.
-
-## Kompilace, testy a instalace
+Dependencies: `gcc`/`cc`, `libjpeg`, `libpng16`, `libm`.
 
 ```sh
 make
 make test
-make install   # nainstaluje do ~/bin/palettegen
+make install   # installs to ~/bin/palettegen (override with PREFIX=...)
 ```
 
-## Přímý přenos palety z jednoho obrázku na druhý (bez ImageMagick)
+## Synopsis
 
 ```sh
-# 1) -t <cíl> <zdroj_palety> (výchozí: CLUT podle jasu + auto-level + Bayer 8×8 dither)
-palettegen -v -t cil.jpg -o vystup.png paleta.jpg
-
-# 2) -p <zdroj_palety> <cíl> (alternativní pořadí)
-palettegen -p paleta.jpg -o vystup.png cil.jpg
-
-# 3) Dva poziční argumenty: <zdroj_palety> <cíl>
-palettegen -o vystup.png paleta.jpg cil.jpg
-
-# Hrubší 16barevný retro Bayer 4×4 dither + uložení proužku palety (-P):
-palettegen -n 16 -d bayer4 -H 32 -P strip16.png -t cil.jpg -o vystup16.png paleta.jpg
-
-# Nejbližší RGB remap pro barevné vstupy s Floyd-Steinberg ditheringem a výstupem JPEG:
-palettegen -n 64 -T rgb -d fs -t cil.jpg -o vystup.jpg paleta.jpg
-
-# Bez auto-level roztažení jasu (-A) a bez ditheringu (-d none):
-palettegen -A -d none -t cil.jpg -o vystup_flat.png paleta.jpg
-
-# Samizdat Xerox 1-bit dither (kontrast 2.4, jas 1.1, unsharp mask + 1-bit Floyd-Steinberg):
-# a) Čistá 1-bit černobílá tisková deska (skutečný 1-bit PNG):
-palettegen -X -o deska_1bit.png foto.jpg
-palettegen -X -C 1.35 -B 0.96 -o jemny_xerox.png foto.jpg
-
-# b) 1-bit duotone Xerox v krajních barvách extrahované palety (inkoust=pal[0], papír=pal[N-1]):
-palettegen -d xerox -p paleta.jpg -o duotone_1bit.png foto.jpg
+palettegen [options] <palette_image>
+palettegen [options] <palette_image> <target_image>
+palettegen [options] -t <target_image> -o <out> <palette_image>
+palettegen [options] -p <palette_image> -o <out> <target_image>
+palettegen -X [options] -o <out.png> <image>
 ```
 
-## Použití s ImageMagick (`-ordered-dither` + `-clut`)
+## Options
+
+### Palette extraction
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `-m <mode>` | `lines` | Sampling mode: `lines` (equal-length seeded lerp lines) or `stride` (coprime golden-ratio pixel stride) |
+| `-n <N>` | `256` | Number of unique colors (`2..65536`) |
+| `-L <lines>` | `4` | Number of sampling lines in `lines` mode (`1..1024`) |
+| `-S <seed>` | `1818` | SplitMix64 PRNG seed for `lines` mode |
+| `-s <sort>` | `lum` | Palette sort order: `lum`, `hue`, `sat`, `raw` |
+| `-f <fmt>` | `ppm` | Output format: `ppm`, `png`, `jpg`, `hex`, `xc` |
+| `-H <height>` | `1` | Output palette LUT height in pixels (`1..4096`) |
+| `-o <file>` | stdout | Output path (`.png` and `.jpg`/`.jpeg` auto-select format) |
+| `-D <file>` | — | Write debug PNG overlay of sampling lines on palette source |
+
+### Palette transfer and 1-bit Xerox dither
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `-t <file>` | — | Target image to recolor with palette from positional `<palette_image>` |
+| `-p <file>` | — | Palette source image (positional argument becomes `<target_image>`) |
+| `-T <mode>` | `clut` | Transfer mode: `clut` (Rec.709 luma -> 1D LUT) or `rgb` (weighted nearest RGB) |
+| `-d <dither>` | `bayer8` | Dithering: `bayer8`, `bayer4`, `fs` (Floyd-Steinberg), `xerox` (1-bit), `none` |
+| `-X` | off | Shorthand for `-d xerox` (1-bit B&W on single input; 2-color `pal[0]`/`pal[N-1]` on transfer; writes 1-bit PNG) |
+| `-C <float>` | `2.4` | Xerox contrast multiplier (`0..20`) |
+| `-B <float>` | `1.1` | Xerox brightness multiplier (`0..10`) |
+| `-A` | off | Disable auto-level stretch in `clut` and `xerox` modes |
+| `-P <file>` | — | Save extracted palette LUT (`.png`/`.ppm`, height `-H`) alongside transfer output |
+
+### General
+
+| Flag | Description |
+| :--- | :--- |
+| `-v` | Print telemetry to stderr |
+| `-h` | Show usage |
+
+## Examples
 
 ```sh
-# Přímá roura bez dočasných souborů (4 oracle čáry, seed 1818, 256 barev):
-palettegen -S 1818 -n 256 paleta.jpg | \
-  magick vstup.jpg -colorspace Gray -auto-level \
-    -ordered-dither o8x8,256 \
-    ppm:- -interpolate Nearest -clut \
-    vystup.png
+# Extract 256-color 1D PNG LUT and hex list
+palettegen -o lut.png source.jpg
+palettegen -n 16 -f hex source.jpg
 
-# Uložení 256×1 PNG LUT, náhledového proužku 256×32 a debug náhledu 4 čar:
-palettegen -v -S 1818 -L 4 -n 256 -D oracle_lines.png -o lut256.png paleta.jpg
-palettegen -S 1818 -L 4 -n 256 -H 32 -o strip256.png paleta.jpg
+# Transfer palette (luma CLUT + Bayer 8x8 dither)
+palettegen -p palette.jpg -o out.png target.jpg
+palettegen -n 32 -d bayer4 -H 32 -P strip.png -t target.jpg -o out.png palette.jpg
 
-# Alternativní seed nebo režim stride (zlatý řez):
-palettegen -S 42 -n 256 paleta.jpg > lut_s42.ppm
-palettegen -m stride -n 256 paleta.jpg > lut_stride.ppm
+# Transfer palette (nearest RGB + Floyd-Steinberg, JPEG output)
+palettegen -n 64 -T rgb -d fs -p palette.jpg -o out.jpg target.jpg
 
-# Export jako ImageMagick xc:'#rrggbb' argumenty:
-palettegen -m stride -n 11 -f xc paleta.jpg
+# 1-bit B&W Xerox dither (1-bit PNG)
+palettegen -X -o plate.png photo.jpg
+palettegen -X -C 1.35 -B 0.96 -o plate_soft.png photo.jpg
+
+# 1-bit duotone Xerox using darkest/lightest colors from palette image
+palettegen -d xerox -p palette.jpg -o duotone.png photo.jpg
+
+# Pipe raw PPM LUT into ImageMagick
+palettegen -n 256 palette.jpg | \
+  magick target.jpg -colorspace Gray -auto-level \
+    -ordered-dither o8x8,256 ppm:- -interpolate Nearest -clut out.png
 ```
