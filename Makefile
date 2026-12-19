@@ -34,6 +34,20 @@ test: palettegen
 	XC_N=$$(./palettegen -m stride -n 11 -f xc "$$TMP/grad.ppm" | wc -w); \
 	echo "TEST lines=$$C_L stride=$$C_S hex_unique=$$HEX_N xc11=$$XC_N low4_width=$$W_LOW"; \
 	test "$$C_L" -eq 256 && test "$$C_S" -eq 256 && test "$$HEX_N" -eq 256 && test "$$XC_N" -eq 11 && test "$$W_LOW" -eq 256; \
+	./palettegen -v -n 16 -T clut -d bayer8 -P "$$TMP/pal16.png" -t "$$TMP/low4.ppm" -o "$$TMP/xfer_clut.png" "$$TMP/grad.ppm"; \
+	./palettegen -n 16 -T clut -d bayer8 -p "$$TMP/grad.ppm" -o "$$TMP/xfer_clut2.png" "$$TMP/low4.ppm"; \
+	cmp -s "$$TMP/xfer_clut.png" "$$TMP/xfer_clut2.png" || { echo "FAIL: -t and -p transfer outputs differ"; exit 1; }; \
+	./palettegen -n 16 -T clut -d bayer8 -o "$$TMP/xfer_pos.png" "$$TMP/grad.ppm" "$$TMP/low4.ppm"; \
+	cmp -s "$$TMP/xfer_clut.png" "$$TMP/xfer_pos.png" || { echo "FAIL: positional transfer output differs"; exit 1; }; \
+	./palettegen -n 16 -T clut -d fs -A -t "$$TMP/grad.ppm" -o "$$TMP/xfer_fs.png" "$$TMP/grad.ppm"; \
+	./palettegen -n 16 -T rgb -d bayer4 -t "$$TMP/grad.ppm" -o "$$TMP/xfer_rgb.png" "$$TMP/grad.ppm"; \
+	./palettegen -n 16 -T rgb -d fs -t "$$TMP/grad.ppm" -o "$$TMP/xfer_rgbfs.jpg" "$$TMP/grad.ppm"; \
+	C_XCLUT=$$(identify -format "%k" "$$TMP/xfer_clut.png"); \
+	C_XRGB=$$(identify -format "%k" "$$TMP/xfer_rgb.png"); \
+	W_P16=$$(identify -format "%w" "$$TMP/pal16.png"); \
+	D_JPG=$$(identify -format "%wx%h" "$$TMP/xfer_rgbfs.jpg"); \
+	echo "TEST xfer_clut_colors=$$C_XCLUT xfer_rgb_colors=$$C_XRGB pal16_w=$$W_P16 jpg_dim=$$D_JPG"; \
+	test "$$C_XCLUT" -le 16 && test "$$C_XRGB" -le 16 && test "$$W_P16" -eq 16 && test "$$D_JPG" = "128x128"; \
 	echo "ALL TESTS PASSED"
 
 clean:

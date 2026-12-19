@@ -21,6 +21,28 @@ make test
 make install   # nainstaluje do ~/bin/palettegen
 ```
 
+## Přímý přenos palety z jednoho obrázku na druhý (bez ImageMagick)
+
+```sh
+# 1) -t <cíl> <zdroj_palety> (výchozí: CLUT podle jasu + auto-level + Bayer 8×8 dither)
+palettegen -v -t cil.jpg -o vystup.png paleta.jpg
+
+# 2) -p <zdroj_palety> <cíl> (alternativní pořadí)
+palettegen -p paleta.jpg -o vystup.png cil.jpg
+
+# 3) Dva poziční argumenty: <zdroj_palety> <cíl>
+palettegen -o vystup.png paleta.jpg cil.jpg
+
+# Hrubší 16barevný retro Bayer 4×4 dither + uložení proužku palety (-P):
+palettegen -n 16 -d bayer4 -H 32 -P strip16.png -t cil.jpg -o vystup16.png paleta.jpg
+
+# Nejbližší RGB remap pro barevné vstupy s Floyd-Steinberg ditheringem a výstupem JPEG:
+palettegen -n 64 -T rgb -d fs -t cil.jpg -o vystup.jpg paleta.jpg
+
+# Bez auto-level roztažení jasu (-A) a bez ditheringu (-d none):
+palettegen -A -d none -t cil.jpg -o vystup_flat.png paleta.jpg
+```
+
 ## Použití s ImageMagick (`-ordered-dither` + `-clut`)
 
 ```sh

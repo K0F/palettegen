@@ -63,9 +63,22 @@ typedef enum {
 typedef enum {
     FMT_PPM = 0,
     FMT_PNG,
+    FMT_JPG,
     FMT_HEX,
     FMT_XC
 } OutFmt;
+
+typedef enum {
+    TRANSFER_CLUT = 0,
+    TRANSFER_RGB
+} TransferMode;
+
+typedef enum {
+    DITHER_BAYER8 = 0,
+    DITHER_BAYER4,
+    DITHER_FS,
+    DITHER_NONE
+} DitherMode;
 
 /* --- Deterministic SplitMix64 PRNG (portable, identical across platforms) --- */
 
@@ -660,19 +673,255 @@ static int ends_with_ci(const char *s, const char *suf) {
     return 1;
 }
 
+static int write_ppm_buf(FILE *fp, const uint8_t *rgb, size_t w, size_t h) {
+    if (fprintf(fp, "P6\n%zu %zu\n255\n", w, h) < 0) return -1;
+    size_t nbytes = w * h * 3;
+    return (fwrite(rgb, 1, nbytes, fp) == nbytes) ? 0 : -1;
+}
+
+static int write_jpeg_buf(FILE *fp, const uint8_t *rgb, size_t w, size_t h, int quality) {
+    struct jpeg_compress_struct cinfo;
+    struct jpeg_error_mgr jerr;
+
+    cinfo.err = jpeg_std_error(&jerr);
+    jpeg_create_compress(&cinfo);
+    jpeg_stdio_dest(&cinfo, fp);
+
+    cinfo.image_width = (JDIMENSION)w;
+    cinfo.image_height = (JDIMENSION)h;
+    cinfo.input_components = 3;
+    cinfo.in_color_space = JCS_RGB;
+
+    jpeg_set_defaults(&cinfo);
+    jpeg_set_quality(&cinfo, quality, TRUE);
+    jpeg_start_compress(&cinfo, TRUE);
+
+    size_t row_stride = w * 3;
+    while (cinfo.next_scanline < cinfo.image_height) {
+        JSAMPROW row = (JSAMPROW)(rgb + (size_t)cinfo.next_scanline * row_stride);
+        jpeg_write_scanlines(&cinfo, &row, 1);
+    }
+
+    jpeg_finish_compress(&cinfo);
+    jpeg_destroy_compress(&cinfo);
+    return 0;
+}
+
+/* --- Palette transfer (CLUT luma-mapped and nearest-RGB remapping) --- */
+
+static const uint8_t BAYER8[8][8] = {
+    { 0, 32,  8, 40,  2, 34, 10, 42},
+    {48, 16, 56, 24, 50, 18, 58, 26},
+    {12, 44,  4, 36, 14, 46,  6, 38},
+    {60, 28, 52, 20, 62, 30, 54, 22},
+    { 3, 35, 11, 43,  1, 33,  9, 41},
+    {51, 19, 59, 27, 49, 17, 57, 25},
+    {15, 47,  7, 39, 13, 45,  5, 37},
+    {63, 31, 55, 23, 61, 29, 53, 21}
+};
+
+static const uint8_t BAYER4[4][4] = {
+    { 0,  8,  2, 10},
+    {12,  4, 14,  6},
+    { 3, 11,  1,  9},
+    {15,  7, 13,  5}
+};
+
+static inline double bayer_offset(size_t x, size_t y, DitherMode dm) {
+    if (dm == DITHER_BAYER8) return ((double)BAYER8[y & 7][x & 7] + 0.5) / 64.0 - 0.5;
+    if (dm == DITHER_BAYER4) return ((double)BAYER4[y & 3][x & 3] + 0.5) / 16.0 - 0.5;
+    return 0.0;
+}
+
+static inline int clamp_i(int v, int lo, int hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+static inline size_t nearest_palette_rgb(int r, int g, int b, const RGB *pal, size_t k) {
+    size_t best = 0;
+    uint64_t best_d = UINT64_MAX;
+    for (size_t i = 0; i < k; i++) {
+        int dr = r - (int)pal[i].r;
+        int dg = g - (int)pal[i].g;
+        int db = b - (int)pal[i].b;
+        /* Perceptually weighted RGB distance (Rec.601 approx) */
+        uint64_t d = (uint64_t)(2 * dr * dr + 4 * dg * dg + 3 * db * db);
+        if (d < best_d) {
+            best_d = d;
+            best = i;
+            if (d == 0) break;
+        }
+    }
+    return best;
+}
+
+static uint8_t *transfer_clut(const Image *target, const RGB *pal, size_t k,
+                              DitherMode dither, int auto_level) {
+    size_t w = target->w, h = target->h;
+    size_t n = w * h;
+    uint8_t *out = malloc(n * 3);
+    if (!out) die("out of memory allocating transfer output");
+
+    /* Compute Rec.709 luma range for optional auto-level */
+    uint32_t min_l = UINT32_MAX, max_l = 0;
+    if (auto_level) {
+        for (size_t i = 0; i < n; i++) {
+            const uint8_t *p = target->rgb + i * 3;
+            uint32_t l = 2126u * p[0] + 7152u * p[1] + 722u * p[2];
+            if (l < min_l) min_l = l;
+            if (l > max_l) max_l = l;
+        }
+    } else {
+        min_l = 0;
+        max_l = 2550000u;
+    }
+    double denom = (max_l > min_l) ? (double)(max_l - min_l) : 1.0;
+    double scale = (double)(k - 1);
+
+    if (dither == DITHER_FS) {
+        double *err_cur = calloc(w + 2, sizeof(double));
+        double *err_nxt = calloc(w + 2, sizeof(double));
+        if (!err_cur || !err_nxt) die("out of memory allocating dither buffer");
+
+        for (size_t y = 0; y < h; y++) {
+            memset(err_nxt, 0, (w + 2) * sizeof(double));
+            for (size_t x = 0; x < w; x++) {
+                size_t idx_px = y * w + x;
+                const uint8_t *p = target->rgb + idx_px * 3;
+                uint32_t l = 2126u * p[0] + 7152u * p[1] + 722u * p[2];
+                double norm = (max_l > min_l) ? ((double)(l - min_l) / denom) : 0.0;
+                double val = norm * scale + err_cur[x + 1];
+                int pi = clamp_i((int)floor(val + 0.5), 0, (int)(k - 1));
+                double err = val - (double)pi;
+
+                err_cur[x + 2] += err * (7.0 / 16.0);
+                err_nxt[x]     += err * (3.0 / 16.0);
+                err_nxt[x + 1] += err * (5.0 / 16.0);
+                err_nxt[x + 2] += err * (1.0 / 16.0);
+
+                out[idx_px * 3 + 0] = pal[pi].r;
+                out[idx_px * 3 + 1] = pal[pi].g;
+                out[idx_px * 3 + 2] = pal[pi].b;
+            }
+            double *tmp = err_cur;
+            err_cur = err_nxt;
+            err_nxt = tmp;
+        }
+        free(err_cur);
+        free(err_nxt);
+    } else {
+        for (size_t y = 0; y < h; y++) {
+            for (size_t x = 0; x < w; x++) {
+                size_t idx_px = y * w + x;
+                const uint8_t *p = target->rgb + idx_px * 3;
+                uint32_t l = 2126u * p[0] + 7152u * p[1] + 722u * p[2];
+                double norm = (max_l > min_l) ? ((double)(l - min_l) / denom) : 0.0;
+                double val = norm * scale + bayer_offset(x, y, dither);
+                int pi = clamp_i((int)floor(val + 0.5), 0, (int)(k - 1));
+
+                out[idx_px * 3 + 0] = pal[pi].r;
+                out[idx_px * 3 + 1] = pal[pi].g;
+                out[idx_px * 3 + 2] = pal[pi].b;
+            }
+        }
+    }
+    return out;
+}
+
+static uint8_t *transfer_rgb(const Image *target, const RGB *pal, size_t k,
+                             DitherMode dither) {
+    size_t w = target->w, h = target->h;
+    size_t n = w * h;
+    uint8_t *out = malloc(n * 3);
+    if (!out) die("out of memory allocating transfer output");
+
+    if (dither == DITHER_FS) {
+        double *err_cur = calloc((w + 2) * 3, sizeof(double));
+        double *err_nxt = calloc((w + 2) * 3, sizeof(double));
+        if (!err_cur || !err_nxt) die("out of memory allocating dither buffer");
+
+        for (size_t y = 0; y < h; y++) {
+            memset(err_nxt, 0, (w + 2) * 3 * sizeof(double));
+            for (size_t x = 0; x < w; x++) {
+                size_t idx_px = y * w + x;
+                const uint8_t *p = target->rgb + idx_px * 3;
+                double rf = (double)p[0] + err_cur[(x + 1) * 3 + 0];
+                double gf = (double)p[1] + err_cur[(x + 1) * 3 + 1];
+                double bf = (double)p[2] + err_cur[(x + 1) * 3 + 2];
+                int ri = clamp_i((int)lround(rf), 0, 255);
+                int gi = clamp_i((int)lround(gf), 0, 255);
+                int bi = clamp_i((int)lround(bf), 0, 255);
+
+                size_t pi = nearest_palette_rgb(ri, gi, bi, pal, k);
+                double er = rf - (double)pal[pi].r;
+                double eg = gf - (double)pal[pi].g;
+                double eb = bf - (double)pal[pi].b;
+
+                const size_t offs[4] = { x + 2, x, x + 1, x + 2 };
+                const double wts[4]  = { 7.0/16.0, 3.0/16.0, 5.0/16.0, 1.0/16.0 };
+                double *rows[4]      = { err_cur, err_nxt, err_nxt, err_nxt };
+                for (int q = 0; q < 4; q++) {
+                    rows[q][offs[q] * 3 + 0] += er * wts[q];
+                    rows[q][offs[q] * 3 + 1] += eg * wts[q];
+                    rows[q][offs[q] * 3 + 2] += eb * wts[q];
+                }
+
+                out[idx_px * 3 + 0] = pal[pi].r;
+                out[idx_px * 3 + 1] = pal[pi].g;
+                out[idx_px * 3 + 2] = pal[pi].b;
+            }
+            double *tmp = err_cur;
+            err_cur = err_nxt;
+            err_nxt = tmp;
+        }
+        free(err_cur);
+        free(err_nxt);
+    } else {
+        double spread = 255.0 / cbrt((double)k);
+        for (size_t y = 0; y < h; y++) {
+            for (size_t x = 0; x < w; x++) {
+                size_t idx_px = y * w + x;
+                const uint8_t *p = target->rgb + idx_px * 3;
+                double off = bayer_offset(x, y, dither) * spread;
+                int ri = clamp_i((int)lround((double)p[0] + off), 0, 255);
+                int gi = clamp_i((int)lround((double)p[1] + off), 0, 255);
+                int bi = clamp_i((int)lround((double)p[2] + off), 0, 255);
+                size_t pi = nearest_palette_rgb(ri, gi, bi, pal, k);
+
+                out[idx_px * 3 + 0] = pal[pi].r;
+                out[idx_px * 3 + 1] = pal[pi].g;
+                out[idx_px * 3 + 2] = pal[pi].b;
+            }
+        }
+    }
+    return out;
+}
+
 static void usage(void) {
     fprintf(stderr,
-        "Usage: palettegen [options] <image>\n"
+        "Usage:\n"
+        "  palettegen [options] <palette_image>\n"
+        "  palettegen [options] -t <target_image> -o <out> <palette_image>\n"
+        "  palettegen [options] -p <palette_image> -o <out> <target_image>\n"
+        "\nPalette extraction options:\n"
         "  -m <mode>    Sampling mode: lines (default, oracle lerp lines) | stride\n"
         "  -n <N>       Number of unique colors (default: 256, range: 2..65536)\n"
         "  -L <lines>   Number of equal-length oracle lines in lines mode (default: 4)\n"
         "  -S <seed>    Deterministic PRNG seed (default: 1818)\n"
         "  -s <sort>    Sort order: lum (default), hue, sat, raw\n"
-        "  -f <fmt>     Output format: ppm (default), png, hex, xc\n"
+        "  -f <fmt>     Output format: ppm (default), png, jpg, hex, xc\n"
         "  -H <height>  Output LUT height in pixels (default: 1)\n"
-        "  -o <file>    Output file path (default: stdout; .png auto-selects PNG)\n"
-        "  -D <file>    Write debug PNG overlay showing the oracle lines on source\n"
-        "  -v           Verbose sampling telemetry to stderr\n"
+        "  -o <file>    Output file path (default: stdout; .png/.jpg auto-select format)\n"
+        "  -D <file>    Write debug PNG overlay showing the oracle lines on palette source\n"
+        "\nPalette transfer options:\n"
+        "  -t <file>    Target image to recolor using palette extracted from <palette_image>\n"
+        "  -p <file>    Palette source image (positional arg then acts as <target_image>)\n"
+        "  -T <mode>    Transfer mode: clut (default, luma->CLUT) | rgb (nearest RGB)\n"
+        "  -d <dither>  Dithering: bayer8 (default), bayer4, fs (Floyd-Steinberg), none\n"
+        "  -A           Disable auto-level stretch in clut transfer mode\n"
+        "  -P <file>    Also save extracted palette LUT to <file> (.png/.ppm) during transfer\n"
+        "\nGeneral:\n"
+        "  -v           Verbose telemetry to stderr\n"
         "  -h           Show this help\n");
 }
 
@@ -687,10 +936,16 @@ int main(int argc, char **argv) {
     int fmt_explicit = 0;
     const char *out_path = NULL;
     const char *debug_path = NULL;
+    const char *target_path = NULL;
+    const char *pal_src_opt = NULL;
+    const char *pal_out_path = NULL;
+    TransferMode transfer_mode = TRANSFER_CLUT;
+    DitherMode dither_mode = DITHER_BAYER8;
+    int auto_level = 1;
     int verbose = 0;
 
     int opt;
-    while ((opt = getopt(argc, argv, "m:n:L:S:s:f:H:o:D:vh")) != -1) {
+    while ((opt = getopt(argc, argv, "m:n:L:S:s:f:H:o:D:t:p:T:d:AP:vh")) != -1) {
         switch (opt) {
             case 'm':
                 if (strcmp(optarg, "lines") == 0) mode = MODE_LINES;
@@ -729,15 +984,40 @@ int main(int argc, char **argv) {
                 fmt_explicit = 1;
                 if (strcmp(optarg, "ppm") == 0) fmt = FMT_PPM;
                 else if (strcmp(optarg, "png") == 0) fmt = FMT_PNG;
+                else if (strcmp(optarg, "jpg") == 0 || strcmp(optarg, "jpeg") == 0) fmt = FMT_JPG;
                 else if (strcmp(optarg, "hex") == 0) fmt = FMT_HEX;
                 else if (strcmp(optarg, "xc") == 0) fmt = FMT_XC;
-                else die("unknown -f format (use ppm, png, hex, xc)");
+                else die("unknown -f format (use ppm, png, jpg, hex, xc)");
                 break;
             case 'o':
                 out_path = optarg;
                 break;
             case 'D':
                 debug_path = optarg;
+                break;
+            case 't':
+                target_path = optarg;
+                break;
+            case 'p':
+                pal_src_opt = optarg;
+                break;
+            case 'T':
+                if (strcmp(optarg, "clut") == 0) transfer_mode = TRANSFER_CLUT;
+                else if (strcmp(optarg, "rgb") == 0) transfer_mode = TRANSFER_RGB;
+                else die("unknown -T transfer mode (use clut or rgb)");
+                break;
+            case 'd':
+                if (strcmp(optarg, "bayer8") == 0) dither_mode = DITHER_BAYER8;
+                else if (strcmp(optarg, "bayer4") == 0) dither_mode = DITHER_BAYER4;
+                else if (strcmp(optarg, "fs") == 0) dither_mode = DITHER_FS;
+                else if (strcmp(optarg, "none") == 0) dither_mode = DITHER_NONE;
+                else die("unknown -d dither mode (use bayer8, bayer4, fs, none)");
+                break;
+            case 'A':
+                auto_level = 0;
+                break;
+            case 'P':
+                pal_out_path = optarg;
                 break;
             case 'v':
                 verbose = 1;
@@ -749,16 +1029,29 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (optind >= argc) {
-        usage();
-        return 1;
+    const char *pal_src_path = NULL;
+    if (pal_src_opt) {
+        pal_src_path = pal_src_opt;
+        if (!target_path && optind < argc) target_path = argv[optind++];
+    } else {
+        if (optind >= argc) {
+            usage();
+            return 1;
+        }
+        pal_src_path = argv[optind++];
+        if (!target_path && optind < argc) target_path = argv[optind++];
     }
 
-    if (!fmt_explicit && out_path && ends_with_ci(out_path, ".png"))
-        fmt = FMT_PNG;
+    if (!fmt_explicit && out_path) {
+        if (ends_with_ci(out_path, ".png")) fmt = FMT_PNG;
+        else if (ends_with_ci(out_path, ".jpg") || ends_with_ci(out_path, ".jpeg")) fmt = FMT_JPG;
+    }
+
+    if (target_path && (fmt == FMT_HEX || fmt == FMT_XC))
+        die("-f hex/xc cannot be used when transferring palette to a target image");
 
     Image img;
-    if (load_image(argv[optind], &img) < 0) return 1;
+    if (load_image(pal_src_path, &img) < 0) return 1;
 
     RGB *pal = malloc(k * sizeof(RGB));
     if (!pal) die("out of memory");
@@ -821,11 +1114,22 @@ int main(int argc, char **argv) {
     else if (sort_mode == SORT_HUE) qsort(pal, k, sizeof(RGB), cmp_hue);
     else if (sort_mode == SORT_SAT) qsort(pal, k, sizeof(RGB), cmp_sat);
 
-    FILE *out = stdout;
-    if (out_path) {
-        out = fopen(out_path, "wb");
-        if (!out) {
-            fprintf(stderr, "palettegen: cannot open '%s': %s\n", out_path, strerror(errno));
+    /* Optionally save extracted palette alongside transfer */
+    if (pal_out_path) {
+        FILE *pfp = fopen(pal_out_path, "wb");
+        if (!pfp) {
+            fprintf(stderr, "palettegen: cannot open '%s': %s\n", pal_out_path, strerror(errno));
+            free(lines);
+            free(pal);
+            free(img.rgb);
+            return 1;
+        }
+        int prc = ends_with_ci(pal_out_path, ".png")
+            ? write_png_pal(pfp, pal, k, height)
+            : write_ppm(pfp, pal, k, height);
+        fclose(pfp);
+        if (prc < 0) {
+            fprintf(stderr, "palettegen: failed to write palette '%s'\n", pal_out_path);
             free(lines);
             free(pal);
             free(img.rgb);
@@ -834,25 +1138,92 @@ int main(int argc, char **argv) {
     }
 
     int rc = 0;
-    switch (fmt) {
-        case FMT_PPM:
-            rc = write_ppm(out, pal, k, height);
-            break;
-        case FMT_PNG:
-            rc = write_png_pal(out, pal, k, height);
-            break;
-        case FMT_HEX:
-            for (size_t i = 0; i < k; i++)
-                fprintf(out, "#%02x%02x%02x\n", pal[i].r, pal[i].g, pal[i].b);
-            break;
-        case FMT_XC:
-            for (size_t i = 0; i < k; i++)
-                fprintf(out, "%sxc:'#%02x%02x%02x'", i ? " " : "", pal[i].r, pal[i].g, pal[i].b);
-            fputc('\n', out);
-            break;
+    if (target_path) {
+        Image target;
+        if (load_image(target_path, &target) < 0) {
+            free(lines);
+            free(pal);
+            free(img.rgb);
+            return 1;
+        }
+
+        uint8_t *xfer = (transfer_mode == TRANSFER_CLUT)
+            ? transfer_clut(&target, pal, k, dither_mode, auto_level)
+            : transfer_rgb(&target, pal, k, dither_mode);
+
+        if (verbose) {
+            const char *tstr = (transfer_mode == TRANSFER_CLUT) ? "clut" : "rgb";
+            const char *dstr = (dither_mode == DITHER_BAYER8) ? "bayer8"
+                             : (dither_mode == DITHER_BAYER4) ? "bayer4"
+                             : (dither_mode == DITHER_FS)     ? "fs" : "none";
+            fprintf(stderr, "palettegen: transfer %s -> %s (%zux%zu) | T=%s dither=%s auto_level=%d | colors=%zu\n",
+                    pal_src_path, target_path, target.w, target.h, tstr, dstr, auto_level, k);
+        }
+
+        FILE *out = stdout;
+        if (out_path) {
+            out = fopen(out_path, "wb");
+            if (!out) {
+                fprintf(stderr, "palettegen: cannot open '%s': %s\n", out_path, strerror(errno));
+                free(xfer);
+                free(target.rgb);
+                free(lines);
+                free(pal);
+                free(img.rgb);
+                return 1;
+            }
+        }
+
+        if (fmt == FMT_PNG) rc = write_png_buf(out, xfer, target.w, target.h);
+        else if (fmt == FMT_JPG) rc = write_jpeg_buf(out, xfer, target.w, target.h, 95);
+        else rc = write_ppm_buf(out, xfer, target.w, target.h);
+
+        if (out_path) fclose(out);
+        free(xfer);
+        free(target.rgb);
+    } else {
+        FILE *out = stdout;
+        if (out_path) {
+            out = fopen(out_path, "wb");
+            if (!out) {
+                fprintf(stderr, "palettegen: cannot open '%s': %s\n", out_path, strerror(errno));
+                free(lines);
+                free(pal);
+                free(img.rgb);
+                return 1;
+            }
+        }
+
+        switch (fmt) {
+            case FMT_PPM:
+                rc = write_ppm(out, pal, k, height);
+                break;
+            case FMT_PNG:
+                rc = write_png_pal(out, pal, k, height);
+                break;
+            case FMT_JPG: {
+                uint8_t *buf = malloc(k * height * 3);
+                if (!buf) die("out of memory");
+                for (size_t y = 0; y < height; y++)
+                    memcpy(buf + y * k * 3, pal, k * 3);
+                rc = write_jpeg_buf(out, buf, k, height, 95);
+                free(buf);
+                break;
+            }
+            case FMT_HEX:
+                for (size_t i = 0; i < k; i++)
+                    fprintf(out, "#%02x%02x%02x\n", pal[i].r, pal[i].g, pal[i].b);
+                break;
+            case FMT_XC:
+                for (size_t i = 0; i < k; i++)
+                    fprintf(out, "%sxc:'#%02x%02x%02x'", i ? " " : "", pal[i].r, pal[i].g, pal[i].b);
+                fputc('\n', out);
+                break;
+        }
+
+        if (out_path) fclose(out);
     }
 
-    if (out_path) fclose(out);
     free(lines);
     free(pal);
     free(img.rgb);
