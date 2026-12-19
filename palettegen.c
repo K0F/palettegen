@@ -77,6 +77,7 @@ typedef enum {
     DITHER_BAYER8 = 0,
     DITHER_BAYER4,
     DITHER_FS,
+    DITHER_XEROX,
     DITHER_NONE
 } DitherMode;
 
@@ -897,12 +898,196 @@ static uint8_t *transfer_rgb(const Image *target, const RGB *pal, size_t k,
     return out;
 }
 
+static int write_png_1bit(FILE *fp, const uint8_t *bits, size_t w, size_t h,
+                          RGB ink, RGB paper) {
+    png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
+    if (!png) return -1;
+    png_infop info = png_create_info_struct(png);
+    if (!info) {
+        png_destroy_write_struct(&png, NULL);
+        return -1;
+    }
+    if (setjmp(png_jmpbuf(png))) {
+        png_destroy_write_struct(&png, &info);
+        return -1;
+    }
+
+    int is_bw = (ink.r == 0 && ink.g == 0 && ink.b == 0 &&
+                 paper.r == 255 && paper.g == 255 && paper.b == 255);
+
+    png_init_io(png, fp);
+    png_set_IHDR(png, info, (png_uint_32)w, (png_uint_32)h, 1,
+                 is_bw ? PNG_COLOR_TYPE_GRAY : PNG_COLOR_TYPE_PALETTE,
+                 PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT,
+                 PNG_FILTER_TYPE_DEFAULT);
+
+    if (!is_bw) {
+        png_color plte[2];
+        plte[0].red = ink.r;   plte[0].green = ink.g;   plte[0].blue = ink.b;
+        plte[1].red = paper.r; plte[1].green = paper.g; plte[1].blue = paper.b;
+        png_set_PLTE(png, info, plte, 2);
+    }
+
+    png_write_info(png, info);
+
+    size_t row_bytes = (w + 7) / 8;
+    uint8_t *row = malloc(row_bytes);
+    if (!row) {
+        png_destroy_write_struct(&png, &info);
+        return -1;
+    }
+
+    for (size_t y = 0; y < h; y++) {
+        memset(row, 0, row_bytes);
+        const uint8_t *src = bits + y * w;
+        for (size_t x = 0; x < w; x++) {
+            if (src[x]) row[x >> 3] |= (uint8_t)(0x80u >> (x & 7u));
+        }
+        png_write_row(png, row);
+    }
+
+    free(row);
+    png_write_end(png, NULL);
+    png_destroy_write_struct(&png, &info);
+    return 0;
+}
+
+static inline double clamp_d(double v, double lo, double hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+/*
+ * Samizdat Xerox 1-bit dither engine:
+ *   Rec.709 luma -> optional auto-level -> brightness & contrast burn ->
+ *   5-tap Gaussian unsharp mask (amount 1.8, threshold 3) ->
+ *   1-bit Floyd-Steinberg error diffusion (0 = ink, 1 = paper).
+ */
+static uint8_t *xerox_1bit_mask(const Image *target, int auto_level,
+                                double contrast, double brightness) {
+    size_t w = target->w, h = target->h;
+    size_t n = w * h;
+    float *lum = malloc(n * sizeof(float));
+    float *tmp = malloc(n * sizeof(float));
+    float *blur = malloc(n * sizeof(float));
+    uint8_t *bits = malloc(n);
+    if (!lum || !tmp || !blur || !bits)
+        die("out of memory allocating xerox 1-bit buffers");
+
+    double min_l = 255.0, max_l = 0.0;
+    for (size_t i = 0; i < n; i++) {
+        const uint8_t *p = target->rgb + i * 3;
+        double l = 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2];
+        lum[i] = (float)l;
+        if (l < min_l) min_l = l;
+        if (l > max_l) max_l = l;
+    }
+
+    /* Optional auto-level + brightness boost */
+    double denom = (max_l > min_l) ? (max_l - min_l) : 1.0;
+    double sum = 0.0;
+    for (size_t i = 0; i < n; i++) {
+        double v = lum[i];
+        if (auto_level && max_l > min_l)
+            v = (v - min_l) * (255.0 / denom);
+        v = clamp_d(v * brightness, 0.0, 255.0);
+        lum[i] = (float)v;
+        sum += v;
+    }
+
+    /* High-contrast Xerox burn around image mean (matches PIL ImageEnhance.Contrast) */
+    double mean = (n > 0) ? (sum / (double)n) : 127.5;
+    for (size_t i = 0; i < n; i++) {
+        double v = mean + ((double)lum[i] - mean) * contrast;
+        lum[i] = (float)clamp_d(v, 0.0, 255.0);
+    }
+
+    /* Separable 5-tap Gaussian blur [1 4 6 4 1]/16 for unsharp mask */
+    for (size_t y = 0; y < h; y++) {
+        const float *row = lum + y * w;
+        float *dst = tmp + y * w;
+        for (size_t x = 0; x < w; x++) {
+            size_t xm2 = (x >= 2) ? x - 2 : 0;
+            size_t xm1 = (x >= 1) ? x - 1 : 0;
+            size_t xp1 = (x + 1 < w) ? x + 1 : w - 1;
+            size_t xp2 = (x + 2 < w) ? x + 2 : w - 1;
+            dst[x] = (row[xm2] + 4.0f * row[xm1] + 6.0f * row[x] +
+                      4.0f * row[xp1] + row[xp2]) * (1.0f / 16.0f);
+        }
+    }
+    for (size_t y = 0; y < h; y++) {
+        size_t ym2 = (y >= 2) ? y - 2 : 0;
+        size_t ym1 = (y >= 1) ? y - 1 : 0;
+        size_t yp1 = (y + 1 < h) ? y + 1 : h - 1;
+        size_t yp2 = (y + 2 < h) ? y + 2 : h - 1;
+        for (size_t x = 0; x < w; x++) {
+            blur[y * w + x] = (tmp[ym2 * w + x] + 4.0f * tmp[ym1 * w + x] +
+                               6.0f * tmp[y * w + x] + 4.0f * tmp[yp1 * w + x] +
+                               tmp[yp2 * w + x]) * (1.0f / 16.0f);
+        }
+    }
+
+    /* Unsharp mask: amount 180% (1.8), threshold 3 */
+    for (size_t i = 0; i < n; i++) {
+        double diff = (double)lum[i] - (double)blur[i];
+        if (fabs(diff) >= 3.0) {
+            lum[i] = (float)clamp_d((double)lum[i] + 1.8 * diff, 0.0, 255.0);
+        }
+    }
+
+    free(tmp);
+    free(blur);
+
+    /* 1-bit Floyd-Steinberg error diffusion */
+    double *err_cur = calloc(w + 2, sizeof(double));
+    double *err_nxt = calloc(w + 2, sizeof(double));
+    if (!err_cur || !err_nxt) die("out of memory allocating xerox dither buffer");
+
+    for (size_t y = 0; y < h; y++) {
+        memset(err_nxt, 0, (w + 2) * sizeof(double));
+        for (size_t x = 0; x < w; x++) {
+            size_t idx = y * w + x;
+            double val = (double)lum[idx] + err_cur[x + 1];
+            uint8_t bit = (val >= 127.5) ? 1u : 0u;
+            double q = bit ? 255.0 : 0.0;
+            double err = val - q;
+
+            err_cur[x + 2] += err * (7.0 / 16.0);
+            err_nxt[x]     += err * (3.0 / 16.0);
+            err_nxt[x + 1] += err * (5.0 / 16.0);
+            err_nxt[x + 2] += err * (1.0 / 16.0);
+
+            bits[idx] = bit;
+        }
+        double *swp = err_cur;
+        err_cur = err_nxt;
+        err_nxt = swp;
+    }
+
+    free(err_cur);
+    free(err_nxt);
+    free(lum);
+    return bits;
+}
+
+static uint8_t *expand_1bit_rgb(const uint8_t *bits, size_t n, RGB ink, RGB paper) {
+    uint8_t *rgb = malloc(n * 3);
+    if (!rgb) die("out of memory allocating RGB output");
+    for (size_t i = 0; i < n; i++) {
+        RGB c = bits[i] ? paper : ink;
+        rgb[i * 3 + 0] = c.r;
+        rgb[i * 3 + 1] = c.g;
+        rgb[i * 3 + 2] = c.b;
+    }
+    return rgb;
+}
+
 static void usage(void) {
     fprintf(stderr,
         "Usage:\n"
         "  palettegen [options] <palette_image>\n"
         "  palettegen [options] -t <target_image> -o <out> <palette_image>\n"
         "  palettegen [options] -p <palette_image> -o <out> <target_image>\n"
+        "  palettegen -X [options] -o <out.png> <image>\n"
         "\nPalette extraction options:\n"
         "  -m <mode>    Sampling mode: lines (default, oracle lerp lines) | stride\n"
         "  -n <N>       Number of unique colors (default: 256, range: 2..65536)\n"
@@ -913,12 +1098,15 @@ static void usage(void) {
         "  -H <height>  Output LUT height in pixels (default: 1)\n"
         "  -o <file>    Output file path (default: stdout; .png/.jpg auto-select format)\n"
         "  -D <file>    Write debug PNG overlay showing the oracle lines on palette source\n"
-        "\nPalette transfer options:\n"
+        "\nPalette transfer & Xerox 1-bit options:\n"
         "  -t <file>    Target image to recolor using palette extracted from <palette_image>\n"
         "  -p <file>    Palette source image (positional arg then acts as <target_image>)\n"
         "  -T <mode>    Transfer mode: clut (default, luma->CLUT) | rgb (nearest RGB)\n"
-        "  -d <dither>  Dithering: bayer8 (default), bayer4, fs (Floyd-Steinberg), none\n"
-        "  -A           Disable auto-level stretch in clut transfer mode\n"
+        "  -d <dither>  Dithering: bayer8 (default), bayer4, fs, xerox (1-bit), none\n"
+        "  -X           Shortcut for Xerox 1-bit dither (-d xerox; standalone B&W or 2-color palette)\n"
+        "  -C <float>   Xerox contrast burn factor (default: 2.4)\n"
+        "  -B <float>   Xerox brightness factor (default: 1.1)\n"
+        "  -A           Disable auto-level stretch in clut/xerox modes\n"
         "  -P <file>    Also save extracted palette LUT to <file> (.png/.ppm) during transfer\n"
         "\nGeneral:\n"
         "  -v           Verbose telemetry to stderr\n"
@@ -941,11 +1129,13 @@ int main(int argc, char **argv) {
     const char *pal_out_path = NULL;
     TransferMode transfer_mode = TRANSFER_CLUT;
     DitherMode dither_mode = DITHER_BAYER8;
+    double xerox_contrast = 2.4;
+    double xerox_brightness = 1.1;
     int auto_level = 1;
     int verbose = 0;
 
     int opt;
-    while ((opt = getopt(argc, argv, "m:n:L:S:s:f:H:o:D:t:p:T:d:AP:vh")) != -1) {
+    while ((opt = getopt(argc, argv, "m:n:L:S:s:f:H:o:D:t:p:T:d:XC:B:AP:vh")) != -1) {
         switch (opt) {
             case 'm':
                 if (strcmp(optarg, "lines") == 0) mode = MODE_LINES;
@@ -1010,8 +1200,22 @@ int main(int argc, char **argv) {
                 if (strcmp(optarg, "bayer8") == 0) dither_mode = DITHER_BAYER8;
                 else if (strcmp(optarg, "bayer4") == 0) dither_mode = DITHER_BAYER4;
                 else if (strcmp(optarg, "fs") == 0) dither_mode = DITHER_FS;
+                else if (strcmp(optarg, "xerox") == 0) dither_mode = DITHER_XEROX;
                 else if (strcmp(optarg, "none") == 0) dither_mode = DITHER_NONE;
-                else die("unknown -d dither mode (use bayer8, bayer4, fs, none)");
+                else die("unknown -d dither mode (use bayer8, bayer4, fs, xerox, none)");
+                break;
+            case 'X':
+                dither_mode = DITHER_XEROX;
+                break;
+            case 'C':
+                xerox_contrast = strtod(optarg, NULL);
+                if (xerox_contrast <= 0.0 || xerox_contrast > 20.0)
+                    die("-C contrast must be in (0, 20]");
+                break;
+            case 'B':
+                xerox_brightness = strtod(optarg, NULL);
+                if (xerox_brightness <= 0.0 || xerox_brightness > 10.0)
+                    die("-B brightness must be in (0, 10]");
                 break;
             case 'A':
                 auto_level = 0;
@@ -1047,8 +1251,49 @@ int main(int argc, char **argv) {
         else if (ends_with_ci(out_path, ".jpg") || ends_with_ci(out_path, ".jpeg")) fmt = FMT_JPG;
     }
 
-    if (target_path && (fmt == FMT_HEX || fmt == FMT_XC))
-        die("-f hex/xc cannot be used when transferring palette to a target image");
+    if ((target_path || dither_mode == DITHER_XEROX) && (fmt == FMT_HEX || fmt == FMT_XC))
+        die("-f hex/xc cannot be used when rendering a dithered/transferred image");
+
+    /* Standalone 1-bit B&W Xerox plate (single input image, no separate target) */
+    if (dither_mode == DITHER_XEROX && !target_path) {
+        Image src_img;
+        if (load_image(pal_src_path, &src_img) < 0) return 1;
+
+        RGB ink = {0, 0, 0};
+        RGB paper = {255, 255, 255};
+        uint8_t *bits = xerox_1bit_mask(&src_img, auto_level, xerox_contrast, xerox_brightness);
+
+        if (verbose) {
+            fprintf(stderr, "palettegen: xerox 1-bit %s (%zux%zu) | contrast=%.2f brightness=%.2f auto_level=%d | B&W 1-bit\n",
+                    pal_src_path, src_img.w, src_img.h, xerox_contrast, xerox_brightness, auto_level);
+        }
+
+        FILE *out = stdout;
+        if (out_path) {
+            out = fopen(out_path, "wb");
+            if (!out) {
+                fprintf(stderr, "palettegen: cannot open '%s': %s\n", out_path, strerror(errno));
+                free(bits);
+                free(src_img.rgb);
+                return 1;
+            }
+        }
+
+        int xrc = 0;
+        if (fmt == FMT_PNG) {
+            xrc = write_png_1bit(out, bits, src_img.w, src_img.h, ink, paper);
+        } else {
+            uint8_t *rgb = expand_1bit_rgb(bits, src_img.w * src_img.h, ink, paper);
+            if (fmt == FMT_JPG) xrc = write_jpeg_buf(out, rgb, src_img.w, src_img.h, 95);
+            else xrc = write_ppm_buf(out, rgb, src_img.w, src_img.h);
+            free(rgb);
+        }
+
+        if (out_path) fclose(out);
+        free(bits);
+        free(src_img.rgb);
+        return xrc < 0 ? 1 : 0;
+    }
 
     Image img;
     if (load_image(pal_src_path, &img) < 0) return 1;
@@ -1147,40 +1392,80 @@ int main(int argc, char **argv) {
             return 1;
         }
 
-        uint8_t *xfer = (transfer_mode == TRANSFER_CLUT)
-            ? transfer_clut(&target, pal, k, dither_mode, auto_level)
-            : transfer_rgb(&target, pal, k, dither_mode);
+        if (dither_mode == DITHER_XEROX) {
+            RGB ink = pal[0];
+            RGB paper = pal[k - 1];
+            uint8_t *bits = xerox_1bit_mask(&target, auto_level, xerox_contrast, xerox_brightness);
 
-        if (verbose) {
-            const char *tstr = (transfer_mode == TRANSFER_CLUT) ? "clut" : "rgb";
-            const char *dstr = (dither_mode == DITHER_BAYER8) ? "bayer8"
-                             : (dither_mode == DITHER_BAYER4) ? "bayer4"
-                             : (dither_mode == DITHER_FS)     ? "fs" : "none";
-            fprintf(stderr, "palettegen: transfer %s -> %s (%zux%zu) | T=%s dither=%s auto_level=%d | colors=%zu\n",
-                    pal_src_path, target_path, target.w, target.h, tstr, dstr, auto_level, k);
-        }
-
-        FILE *out = stdout;
-        if (out_path) {
-            out = fopen(out_path, "wb");
-            if (!out) {
-                fprintf(stderr, "palettegen: cannot open '%s': %s\n", out_path, strerror(errno));
-                free(xfer);
-                free(target.rgb);
-                free(lines);
-                free(pal);
-                free(img.rgb);
-                return 1;
+            if (verbose) {
+                fprintf(stderr, "palettegen: xerox 1-bit transfer %s -> %s (%zux%zu) | contrast=%.2f brightness=%.2f auto_level=%d | ink=#%02x%02x%02x paper=#%02x%02x%02x\n",
+                        pal_src_path, target_path, target.w, target.h,
+                        xerox_contrast, xerox_brightness, auto_level,
+                        ink.r, ink.g, ink.b, paper.r, paper.g, paper.b);
             }
+
+            FILE *out = stdout;
+            if (out_path) {
+                out = fopen(out_path, "wb");
+                if (!out) {
+                    fprintf(stderr, "palettegen: cannot open '%s': %s\n", out_path, strerror(errno));
+                    free(bits);
+                    free(target.rgb);
+                    free(lines);
+                    free(pal);
+                    free(img.rgb);
+                    return 1;
+                }
+            }
+
+            if (fmt == FMT_PNG) {
+                rc = write_png_1bit(out, bits, target.w, target.h, ink, paper);
+            } else {
+                uint8_t *rgb = expand_1bit_rgb(bits, target.w * target.h, ink, paper);
+                if (fmt == FMT_JPG) rc = write_jpeg_buf(out, rgb, target.w, target.h, 95);
+                else rc = write_ppm_buf(out, rgb, target.w, target.h);
+                free(rgb);
+            }
+
+            if (out_path) fclose(out);
+            free(bits);
+            free(target.rgb);
+        } else {
+            uint8_t *xfer = (transfer_mode == TRANSFER_CLUT)
+                ? transfer_clut(&target, pal, k, dither_mode, auto_level)
+                : transfer_rgb(&target, pal, k, dither_mode);
+
+            if (verbose) {
+                const char *tstr = (transfer_mode == TRANSFER_CLUT) ? "clut" : "rgb";
+                const char *dstr = (dither_mode == DITHER_BAYER8) ? "bayer8"
+                                 : (dither_mode == DITHER_BAYER4) ? "bayer4"
+                                 : (dither_mode == DITHER_FS)     ? "fs" : "none";
+                fprintf(stderr, "palettegen: transfer %s -> %s (%zux%zu) | T=%s dither=%s auto_level=%d | colors=%zu\n",
+                        pal_src_path, target_path, target.w, target.h, tstr, dstr, auto_level, k);
+            }
+
+            FILE *out = stdout;
+            if (out_path) {
+                out = fopen(out_path, "wb");
+                if (!out) {
+                    fprintf(stderr, "palettegen: cannot open '%s': %s\n", out_path, strerror(errno));
+                    free(xfer);
+                    free(target.rgb);
+                    free(lines);
+                    free(pal);
+                    free(img.rgb);
+                    return 1;
+                }
+            }
+
+            if (fmt == FMT_PNG) rc = write_png_buf(out, xfer, target.w, target.h);
+            else if (fmt == FMT_JPG) rc = write_jpeg_buf(out, xfer, target.w, target.h, 95);
+            else rc = write_ppm_buf(out, xfer, target.w, target.h);
+
+            if (out_path) fclose(out);
+            free(xfer);
+            free(target.rgb);
         }
-
-        if (fmt == FMT_PNG) rc = write_png_buf(out, xfer, target.w, target.h);
-        else if (fmt == FMT_JPG) rc = write_jpeg_buf(out, xfer, target.w, target.h, 95);
-        else rc = write_ppm_buf(out, xfer, target.w, target.h);
-
-        if (out_path) fclose(out);
-        free(xfer);
-        free(target.rgb);
     } else {
         FILE *out = stdout;
         if (out_path) {

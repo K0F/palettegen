@@ -41,6 +41,14 @@ palettegen -n 64 -T rgb -d fs -t cil.jpg -o vystup.jpg paleta.jpg
 
 # Bez auto-level roztažení jasu (-A) a bez ditheringu (-d none):
 palettegen -A -d none -t cil.jpg -o vystup_flat.png paleta.jpg
+
+# Samizdat Xerox 1-bit dither (kontrast 2.4, jas 1.1, unsharp mask + 1-bit Floyd-Steinberg):
+# a) Čistá 1-bit černobílá tisková deska (skutečný 1-bit PNG):
+palettegen -X -o deska_1bit.png foto.jpg
+palettegen -X -C 1.35 -B 0.96 -o jemny_xerox.png foto.jpg
+
+# b) 1-bit duotone Xerox v krajních barvách extrahované palety (inkoust=pal[0], papír=pal[N-1]):
+palettegen -d xerox -p paleta.jpg -o duotone_1bit.png foto.jpg
 ```
 
 ## Použití s ImageMagick (`-ordered-dither` + `-clut`)

@@ -48,6 +48,13 @@ test: palettegen
 	D_JPG=$$(identify -format "%wx%h" "$$TMP/xfer_rgbfs.jpg"); \
 	echo "TEST xfer_clut_colors=$$C_XCLUT xfer_rgb_colors=$$C_XRGB pal16_w=$$W_P16 jpg_dim=$$D_JPG"; \
 	test "$$C_XCLUT" -le 16 && test "$$C_XRGB" -le 16 && test "$$W_P16" -eq 16 && test "$$D_JPG" = "128x128"; \
+	./palettegen -v -X -o "$$TMP/xerox_bw.png" "$$TMP/grad.ppm"; \
+	./palettegen -v -d xerox -C 1.8 -B 1.0 -p "$$TMP/grad.ppm" -o "$$TMP/xerox_duo.png" "$$TMP/grad.ppm"; \
+	C_XBW=$$(identify -format "%k" "$$TMP/xerox_bw.png"); \
+	D_XBW=$$(identify -format "%z" "$$TMP/xerox_bw.png"); \
+	C_XDUO=$$(identify -format "%k" "$$TMP/xerox_duo.png"); \
+	echo "TEST xerox_bw_colors=$$C_XBW xerox_bw_depth=$$D_XBW xerox_duo_colors=$$C_XDUO"; \
+	test "$$C_XBW" -le 2 && test "$$D_XBW" -eq 1 && test "$$C_XDUO" -le 2; \
 	echo "ALL TESTS PASSED"
 
 clean:
